@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import asyncio
+
+from rich.markup import escape
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import Vertical
+from textual.message import Message
+from textual.widgets import Input, ListItem, ListView, Static
+
+from ..i18n import I18N
+from ..telegram.models import (
+    Chat,
+    SERVICE_ACTION_KEYS,
+    format_chat_time,
+    truncate,
+)
+from .theme import theme_color
+
+
+class Sidebar(Vertical):
+    """Chat list with a local filter."""
+
+    class ChatSelected(Message):
+        def __init__(self, chat: Chat) -> None:
+            super().__init__()
+            self.chat = chat
+
+    def __init__(self, t: I18N, id: str | None = None) -> None:
+        super().__init__(id=id)
+        self.t = t
+        self._all_chats: list[Chat] = []
+        self._visible_chats: list[Chat] = []
+        self._query = ""
+        self._active_chat_id: int | None = None
+        self._rebuild_lock = asyncio.Lock()
+
+    def compose(self) -> ComposeResult:
+        yield Input(placeholder=self.t("search_placeholder"), id="chat-search")
+        yield ListView(id="chat-list")
+
+    def on_mount(self) -> None:
+        self._update_panel_meta()
+        self.query_one("#chat-search", Input).tooltip = self.t("search_placeholder")
+
+    def _update_panel_meta(self) -> None:
+        title = self.t("chats")
+        if self._all_chats:
+            title = f"{title} ({len(self._all_chats)})"
+        self.border_title = f" {title} "
+        self.border_subtitle = " "
+
+    @property
+    def list_view(self) -> ListView:
+        return self.query_one("#chat-list", ListView)
+
+    @property
+    def search_input(self) -> Input:
+        return self.query_one("#chat-search", Input)
+
+    @property
+    def active_chat(self) -> Chat | None:
+        for chat in self._all_chats:
+            if chat.id == self._active_chat_id:
+                return chat
+        return None
+
+    async def set_chats(self, chats: list[Chat]) -> None:
+        self._all_chats = sorted(chats, key=lambda chat: chat.sort_key)
+        await self._rebuild()
+
+    async def _rebuild(self) -> None:
+        async with self._rebuild_lock:
+            await self._rebuild_unlocked()
+        self._update_panel_meta()
+
+    async def _rebuild_unlocked(self) -> None:
+        query = self._query.strip().lower()
+        if query:
+            visible = [
+                chat
+                for chat in self._all_chats
+                if query in chat.title.lower()
+                or query in self._preview(chat).lower()
+                or (chat.username is not None and query in chat.username.lower())
+            ]
+        else:
+            visible = list(self._all_chats)
+        self._visible_chats = visible
+
+        list_view = self.list_view
+        await list_view.clear()
+        if not visible:
+            empty_text = self.t("no_search_results") if query else self.t("no_chats")
+            await list_view.append(
+                ListItem(Static(empty_text, classes="empty"), classes="chat-item")
+            )
+            return
+
+        for chat in visible:
+            item = ListItem(
+                Static(self._chat_renderable(chat), classes="chat-row"),
+                classes="chat-item",
+                name=str(chat.id),
+            )
+            if chat.id == self._active_chat_id:
+                item.add_class("active")
+            await list_view.append(item)
+
+        if self._active_chat_id is not None:
+            index = next(
+                (
+                    idx
+                    for idx, chat in enumerate(visible)
+                    if chat.id == self._active_chat_id
+                ),
+                None,
+            )
+            if index is not None:
+                list_view.index = index
+
+    def _preview(self, chat: Chat) -> str:
+        if chat.last_text:
+            return chat.last_text
+        if chat.last_service_action:
+            return self.t(
+                SERVICE_ACTION_KEYS.get(chat.last_service_action, "service_message")
+            )
+        return ""
+
+    def _chat_renderable(self, chat: Chat) -> Text:
+        time_text = format_chat_time(chat.last_date, self.t)
+        pinned_color = theme_color(self, "tui-title")
+        muted_color = theme_color(self, "tui-subtitle")
+        badge_background = theme_color(self, "tui-badge-background")
+        badge_foreground = theme_color(self, "tui-badge-foreground")
+        dim_color = theme_color(self, "tui-muted")
+        marks = ""
+        if chat.pinned:
+            marks += f"[{pinned_color}]*[/]"
+        if chat.muted:
+            marks += f"[{muted_color}]-[/]"
+        if marks:
+            marks += " "
+        badge = (
+            f" [bold {badge_foreground} on {badge_background}] {chat.unread} [/]"
+            if chat.unread
+            else ""
+        )
+        title = escape(truncate(chat.title, 22))
+        return Text.from_markup(
+            f"{marks}[bold]{title}[/bold]{badge}  [{dim_color}]{escape(time_text)}[/]"
+        )
+
+    def refresh_theme(self) -> None:
+        """Re-render chat rows after the app theme changed."""
+        if not self.is_mounted:
+            return
+        self.run_worker(self._rebuild(), group="theme", exclusive=True)
+
+    async def _select_visible(self, index: int) -> None:
+        if 0 <= index < len(self._visible_chats):
+            await self.select_chat(self._visible_chats[index])
+
+    async def select_chat(self, chat: Chat) -> None:
+        self._active_chat_id = chat.id
+        self._apply_active()
+        self.post_message(self.ChatSelected(chat))
+
+    def _apply_active(self) -> None:
+        """Move the highlight bar onto the active chat row."""
+        index = next(
+            (
+                idx
+                for idx, chat in enumerate(self._visible_chats)
+                if chat.id == self._active_chat_id
+            ),
+            None,
+        )
+        for idx, item in enumerate(self.list_view.children):
+            item.set_class(idx == index, "active")
+        if index is not None:
+            self.list_view.index = index
+
+    async def select_first(self) -> None:
+        if self._visible_chats:
+            await self.select_chat(self._visible_chats[0])
+
+    async def select_chat_by_id(self, chat_id: int | None) -> bool:
+        if chat_id is None:
+            return False
+        for chat in self._visible_chats:
+            if chat.id == chat_id:
+                await self.select_chat(chat)
+                return True
+        return False
+
+    async def set_active(self, chat_id: int) -> None:
+        if self._active_chat_id == chat_id:
+            return
+        self._active_chat_id = chat_id
+        await self._rebuild()
+
+    async def set_unread(self, chat_id: int, unread: int) -> None:
+        updated = False
+        chats: list[Chat] = []
+        for chat in self._all_chats:
+            if chat.id == chat_id and chat.unread != unread:
+                chats.append(chat.with_updates(unread=unread))
+                updated = True
+            else:
+                chats.append(chat)
+        if updated:
+            self._all_chats = sorted(chats, key=lambda item: item.sort_key)
+            await self._rebuild()
+
+    async def touch_chat(
+        self, chat: Chat, text: str, date, unread_delta: int = 0
+    ) -> None:
+        """Update preview/time/unread after a new message."""
+        chats: list[Chat] = []
+        found = False
+        for existing in self._all_chats:
+            if existing.id == chat.id:
+                found = True
+                chats.append(
+                    existing.with_updates(
+                        last_text=text,
+                        last_date=date,
+                        last_service_action=None,
+                        unread=max(0, existing.unread + unread_delta),
+                    )
+                )
+            else:
+                chats.append(existing)
+        if not found:
+            chats.append(
+                chat.with_updates(
+                    last_text=text,
+                    last_date=date,
+                    last_service_action=None,
+                    unread=unread_delta,
+                )
+            )
+        self._all_chats = sorted(chats, key=lambda item: item.sort_key)
+        await self._rebuild()
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "chat-search":
+            return
+        self._query = event.value
+        await self._rebuild()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "chat-search":
+            return
+        self.list_view.focus()
+
+    async def on_list_view_selected(self, event: ListView.Selected) -> None:
+        name = event.item.name
+        if not name:
+            return
+        try:
+            chat_id = int(name)
+        except ValueError:
+            return
+        for chat in self._visible_chats:
+            if chat.id == chat_id:
+                await self.select_chat(chat)
+                return
+
+    def focus_search(self) -> None:
+        self.search_input.focus()

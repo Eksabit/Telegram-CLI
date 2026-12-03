@@ -1,0 +1,183 @@
+from __future__ import annotations
+
+import asyncio
+
+from rich.markup import escape
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import Vertical, VerticalScroll
+from textual.message import Message
+from textual.widgets import Button, Static
+
+from ..i18n import I18N
+from ..telegram.models import (
+    CHAT_KIND_KEYS,
+    Chat,
+    Message as ChatMessage,
+    format_date_label,
+    local_time,
+)
+from .message import MessageWidget
+from .theme import theme_color
+
+
+class ChatView(Vertical):
+    """Message history for the selected chat."""
+
+    class LoadOlder(Message):
+        """Posted when the user asks for older messages."""
+
+    def __init__(self, t: I18N, id: str | None = None) -> None:
+        super().__init__(id=id)
+        self.t = t
+        self._chat: Chat | None = None
+        self._history: list[ChatMessage] = []
+        self._has_more = False
+        self._lock = asyncio.Lock()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="chat-header"):
+            yield Static("", id="chat-subtitle")
+        yield Button(self.t("load_older"), id="load-older")
+        with VerticalScroll(id="messages"):
+            yield Static(self.t("no_chat_selected"), id="chat-empty", classes="empty")
+
+    @property
+    def scroll(self) -> VerticalScroll:
+        return self.query_one("#messages", VerticalScroll)
+
+    @property
+    def load_button(self) -> Button:
+        return self.query_one("#load-older", Button)
+
+    @property
+    def history(self) -> list[ChatMessage]:
+        return list(self._history)
+
+    async def show_chat(self, chat: Chat) -> None:
+        async with self._lock:
+            self._chat = chat
+            self._history = []
+            self._has_more = False
+            self._update_header(chat)
+            await self._render_messages(empty_text=self.t("loading_history"))
+
+    async def update_chat_meta(self, chat: Chat) -> None:
+        if self._chat is None or self._chat.id != chat.id:
+            return
+        self._chat = chat
+        self._update_header(chat)
+
+    async def set_messages(
+        self, chat: Chat, messages: list[ChatMessage], has_more: bool
+    ) -> None:
+        async with self._lock:
+            if self._chat is None or self._chat.id != chat.id:
+                return
+            # A live message may have arrived while the history was loading;
+            # keep it instead of dropping it when the fetched page is applied.
+            fetched = {message.id for message in messages}
+            live = [message for message in self._history if message.id not in fetched]
+            self._chat = chat
+            self._history = sorted([*messages, *live], key=lambda item: item.id)
+            self._has_more = has_more
+            self._update_header(chat)
+            await self._render_messages(empty_text=self.t("no_messages"))
+            self.scroll.scroll_end(animate=False)
+
+    async def append_message(
+        self, message: ChatMessage, chat_id: int | None = None
+    ) -> None:
+        async with self._lock:
+            if self._chat is None:
+                return
+            if chat_id is not None and self._chat.id != chat_id:
+                return
+            # A message sent from this client can arrive twice: once as the
+            # return value of send_message and once as a live update.
+            if any(existing.id == message.id for existing in self._history):
+                return
+            at_end = self.scroll.is_vertical_scroll_end
+            previous_date = (
+                local_time(self._history[-1].date).date() if self._history else None
+            )
+            self._history.append(message)
+
+            widgets: list[Static] = []
+            if previous_date != local_time(message.date).date():
+                separator = format_date_label(message.date, self.t)
+                widgets.append(Static(f"── {separator} ──", classes="date-separator"))
+            widgets.append(MessageWidget(message, self.t))
+            await self.scroll.mount_all(widgets)
+            if at_end:
+                self.scroll.scroll_end(animate=False)
+
+    async def prepend_messages(
+        self, older: list[ChatMessage], has_more: bool, chat_id: int | None = None
+    ) -> None:
+        async with self._lock:
+            if chat_id is not None and (
+                self._chat is None or self._chat.id != chat_id
+            ):
+                return
+            if not older:
+                self._has_more = False
+                self._update_load_button()
+                return
+            old_height = self.scroll.virtual_size.height
+            old_scroll = self.scroll.scroll_y
+            self._history = sorted([*older, *self._history], key=lambda item: item.id)
+            self._has_more = has_more
+            await self._render_messages(empty_text=self.t("no_messages"))
+            self.call_after_refresh(self._restore_scroll, old_scroll, old_height)
+
+    def _restore_scroll(self, old_scroll: float, old_height: int) -> None:
+        delta = self.scroll.virtual_size.height - old_height
+        self.scroll.scroll_to(y=old_scroll + max(delta, 0), animate=False)
+
+    def _update_header(self, chat: Chat) -> None:
+        parts = [self.t(CHAT_KIND_KEYS[chat.kind])]
+        if chat.kind.value in ("user", "bot"):
+            parts.append(self.t("online") if chat.online else self.t("offline"))
+        if chat.username:
+            parts.append(f"@{chat.username}")
+        if chat.unread:
+            parts.append(f"{chat.unread} {self.t('unread')}")
+        color = theme_color(self, "tui-title")
+        self.query_one("#chat-subtitle", Static).update(
+            Text.from_markup(f"[{color}]" + escape(" · ".join(parts)) + f"[/{color}]")
+        )
+
+    def refresh_theme(self) -> None:
+        """Re-render Rich text after the app theme changed."""
+        if self._chat is not None:
+            self._update_header(self._chat)
+
+    async def _render_messages(self, empty_text: str) -> None:
+        scroll = self.scroll
+        await scroll.remove_children()
+        self._update_load_button()
+
+        if not self._history:
+            await scroll.mount(Static(empty_text, classes="empty"))
+            return
+
+        widgets: list[Static] = []
+        previous_date = None
+        for message in self._history:
+            message_date = local_time(message.date).date()
+            if previous_date != message_date:
+                separator = format_date_label(message.date, self.t)
+                widgets.append(Static(f"── {separator} ──", classes="date-separator"))
+                previous_date = message_date
+            widgets.append(MessageWidget(message, self.t))
+        await scroll.mount_all(widgets)
+
+    def _update_load_button(self) -> None:
+        button = self.load_button
+        button.display = self._has_more
+        button.label = self.t("load_older")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "load-older":
+            self.post_message(self.LoadOlder())

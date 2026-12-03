@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Local secrets and session files
+.env
+.env.*
+*.session
+*.session-journal
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
