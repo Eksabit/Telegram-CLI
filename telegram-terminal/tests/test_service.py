@@ -298,3 +298,104 @@ def test_friendly_error_for_connection_problems() -> None:
 
     text = _friendly_error(ConnectionError("Cannot send requests while disconnected"))
     assert "Нет соединения с Telegram" in text
+    english = _friendly_error(
+        ConnectionError("Cannot send requests while disconnected"), language="en"
+    )
+    assert "No connection to Telegram" in english
+
+
+@pytest.mark.asyncio
+async def test_connection_handler_tracks_connect_and_reset() -> None:
+    service = make_service()
+    client = FakeClient()
+    service._client = client
+    service._needs_reconnect = False
+    service._connection_state = None
+    states: list[bool] = []
+    service.set_connection_handler(states.append)
+
+    await service._ensure_connected()
+    await service.reset_connection()
+
+    assert states == [True, False]
+    assert client.calls == ["disconnect"]
+
+
+@pytest.mark.asyncio
+async def test_request_retries_network_error_once() -> None:
+    service = make_service()
+    attempts = 0
+    resets = 0
+    service._connection_state = None
+
+    async def fake_ensure() -> None:
+        return None
+
+    async def fake_reset() -> None:
+        nonlocal resets
+        resets += 1
+
+    def action():
+        nonlocal attempts
+        attempts += 1
+
+        async def run() -> str:
+            if attempts == 1:
+                raise ConnectionError("connection lost")
+            return "ok"
+
+        return run()
+
+    service._ensure_connected = fake_ensure
+    service.reset_connection = fake_reset
+
+    assert await service._request(action) == "ok"
+    assert attempts == 2
+    assert resets == 1
+
+
+@pytest.mark.asyncio
+async def test_request_does_not_retry_non_idempotent_action() -> None:
+    service = make_service()
+    attempts = 0
+    resets = 0
+    service._connection_state = None
+
+    async def fake_ensure() -> None:
+        return None
+
+    async def fake_reset() -> None:
+        nonlocal resets
+        resets += 1
+
+    def action():
+        nonlocal attempts
+        attempts += 1
+
+        async def run() -> str:
+            raise ConnectionError("response lost")
+
+        return run()
+
+    service._ensure_connected = fake_ensure
+    service.reset_connection = fake_reset
+
+    with pytest.raises(ConnectionError):
+        await service._request(action, retry=False)
+    assert attempts == 1
+    assert resets == 0
+
+
+def test_secure_session_file_permissions(tmp_path) -> None:
+    import os
+    import stat
+
+    service = make_service()
+    session = tmp_path / "account.session"
+    session.write_text("data", encoding="utf-8")
+    os.chmod(session, 0o644)
+    service.config = SimpleNamespace(session_path=session)
+
+    service._secure_session_file()
+
+    assert stat.S_IMODE(session.stat().st_mode) == 0o600

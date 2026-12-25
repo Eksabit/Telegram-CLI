@@ -11,13 +11,6 @@ Screen {
 
 /* ---------------------------------------------------------------- top menu */
 
-MenuBar {
-    height: 1;
-    background: $tui-menu-background;
-    color: $tui-menu-foreground;
-    padding: 0 1;
-}
-
 #body {
     height: 1fr;
 }

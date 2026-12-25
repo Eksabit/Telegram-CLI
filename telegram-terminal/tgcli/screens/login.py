@@ -141,11 +141,51 @@ class LoginScreen(Screen):
 
     def action_retry_connect(self) -> None:
         """Re-run the initial connection check (F5 on the login screen)."""
-        if self._busy or self._finished or self._state != "phone":
+        if self._busy or self._finished:
             return
-        self._set_connecting(True)
+        if self._state == "phone":
+            self._set_connecting(True)
+            self._set_status(self.app.i18n("connecting"))
+            self.run_worker(self._connect(), group="login-connect", exclusive=True)
+        elif self._state in ("code", "password"):
+            self.run_worker(
+                self._retry_current_connection(),
+                group="login-connect",
+                exclusive=True,
+            )
+
+    async def _retry_current_connection(self) -> None:
+        """Reconnect while keeping the code/password step and entered text."""
+        if self._busy or self._finished:
+            return
+        self._set_busy(True)
         self._set_status(self.app.i18n("connecting"))
-        self.run_worker(self._connect(), group="login-connect", exclusive=True)
+        try:
+            await self._reset_connection()
+            authorized = await asyncio.wait_for(
+                self.app.service.connect(), timeout=self.CONNECT_TIMEOUT
+            )
+            if authorized:
+                await self._finish()
+            else:
+                prompt = {
+                    "code": "login_code",
+                    "password": "login_password",
+                }.get(self._state, "login_phone")
+                self._set_status(self.app.i18n(prompt))
+        except TimeoutError:
+            logger.warning("reconnect timed out after %.0fs", self.CONNECT_TIMEOUT)
+            await self._reset_connection()
+            self._set_status(self.app.i18n("login_request_timeout"), error=True)
+        except TelegramError as exc:
+            self._set_status(str(exc), error=True)
+        except Exception:
+            logger.exception("reconnect failed unexpectedly")
+            self._set_status(self.app.i18n("login_connect_failed"), error=True)
+        finally:
+            if not self._finished and self.is_mounted:
+                self._set_busy(False)
+                self.input.focus()
 
     async def _submit(self) -> None:
         if self._busy or self._finished:

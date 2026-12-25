@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -584,3 +584,305 @@ async def test_login_request_timeout_enables_input(tmp_path: Path, monkeypatch) 
         assert input_widget.has_focus
         status = app.screen.query_one("#login-status").render()
         assert "не отвечает" in str(status)
+
+
+class MultiChatService(FakeService):
+    def __init__(self) -> None:
+        super().__init__()
+        now = datetime.now()
+        self._chats = [
+            Chat(
+                id=10,
+                title="Alpha",
+                kind=ChatKind.USER,
+                last_text="hello",
+                last_date=now,
+                online=True,
+            ),
+            Chat(
+                id=11,
+                title="Beta",
+                kind=ChatKind.USER,
+                last_text="beta",
+                last_date=now - timedelta(seconds=10),
+            ),
+            Chat(
+                id=12,
+                title="Gamma",
+                kind=ChatKind.USER,
+                last_text="gamma",
+                last_date=now - timedelta(seconds=20),
+            ),
+        ]
+
+    async def iter_dialogs(self, limit: int = 100) -> list[Chat]:
+        return list(self._chats)
+
+    async def get_history(
+        self, chat_id: int, limit: int = 50, offset_id: int = 0
+    ) -> list[Message]:
+        if chat_id == 10:
+            return list(self._messages)
+        return []
+
+
+class ConnectionAwareService(MultiChatService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.connection_handler = None
+
+    def set_connection_handler(self, handler) -> None:
+        self.connection_handler = handler
+
+    def is_connected(self) -> bool:
+        return True
+
+
+class FailingSendService(FakeService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.send_attempts = 0
+
+    async def send_message(self, chat_id: int, text: str) -> Message:
+        self.send_attempts += 1
+        raise TelegramError("send failed")
+
+
+class OrderedSendService(MultiChatService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.order: list[str] = []
+
+    async def send_message(self, chat_id: int, text: str) -> Message:
+        if text == "first":
+            await asyncio.sleep(0.05)
+        self.order.append(text)
+        return Message(
+            id=100 + len(self.order),
+            text=text,
+            out=True,
+            date=datetime.now(),
+            sender_name="Test",
+        )
+
+
+class RetryInCodeService(FakeService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.connect_calls = 0
+        self.resets = 0
+
+    async def connect(self) -> bool:
+        self.connect_calls += 1
+        return self.connect_calls > 1
+
+    async def request_code(self, phone: str) -> None:
+        self.phone = phone
+
+    async def reset_connection(self) -> None:
+        self.resets += 1
+
+
+async def _boot_main(app, pilot) -> MainScreen:
+    for _ in range(80):
+        await pilot.pause()
+        if (
+            isinstance(app.screen, MainScreen)
+            and app.screen._current_chat is not None
+            and app.screen.chat_view.history
+        ):
+            return app.screen
+    raise AssertionError("main screen did not load in time")
+
+
+@pytest.mark.asyncio
+async def test_decorative_menu_is_removed(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=FakeService())
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        assert len(screen.query("#menu-bar")) == 0
+        assert not screen.query("MenuBar")
+
+
+@pytest.mark.asyncio
+async def test_sidebar_jk_navigation_and_drafts_per_chat(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=MultiChatService())
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        assert screen._current_chat is not None
+        assert screen._current_chat.id == 10
+        item10 = screen.sidebar._items[10]
+
+        screen.composer.set_text("alpha draft")
+        await pilot.pause()
+
+        await pilot.press("f2")
+        await pilot.pause()
+        assert screen.sidebar.list_view.has_focus
+        await pilot.press("j")
+        await pilot.pause()
+        assert screen.sidebar.list_view.index == 1
+        await pilot.press("enter")
+        for _ in range(80):
+            await pilot.pause()
+            if screen._current_chat is not None and screen._current_chat.id == 11:
+                break
+        assert screen._current_chat is not None
+        assert screen._current_chat.id == 11
+        assert screen.composer.text == ""
+
+        screen.composer.set_text("beta draft")
+        await pilot.pause()
+        await pilot.press("f2")
+        await pilot.pause()
+        await pilot.press("k")
+        await pilot.pause()
+        assert screen.sidebar.list_view.index == 0
+        await pilot.press("enter")
+        for _ in range(80):
+            await pilot.pause()
+            if screen._current_chat is not None and screen._current_chat.id == 10:
+                break
+        assert screen._current_chat is not None
+        assert screen._current_chat.id == 10
+        assert screen.composer.text == "alpha draft"
+        assert screen.sidebar._items[10] is item10
+
+
+@pytest.mark.asyncio
+async def test_sidebar_search_is_debounced_and_reuses_rows(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=MultiChatService())
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        item11 = screen.sidebar._items[11]
+        search = screen.sidebar.search_input
+        search.focus()
+        await pilot.pause()
+        await pilot.press("b", "e", "t", "a")
+        assert search.value == "beta"
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert [chat.id for chat in screen.sidebar._visible_chats] == [11]
+        assert screen.sidebar._items[11] is item11
+        assert screen.sidebar._items.keys() == {11}
+
+
+@pytest.mark.asyncio
+async def test_connection_state_updates_status_bar(tmp_path: Path) -> None:
+    service = ConnectionAwareService()
+    app = TgCliApp(config=_login_config(tmp_path), service=service)
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        assert service.connection_handler is not None
+        service.connection_handler(False)
+        for _ in range(30):
+            await pilot.pause()
+            if screen.status_bar._connected is False:
+                break
+        assert screen.status_bar._connected is False
+        service.connection_handler(True)
+        for _ in range(30):
+            await pilot.pause()
+            if screen.status_bar._connected is True:
+                break
+        assert screen.status_bar._connected is True
+
+
+@pytest.mark.asyncio
+async def test_failed_send_restores_composer_text(tmp_path: Path) -> None:
+    service = FailingSendService()
+    app = TgCliApp(config=_login_config(tmp_path), service=service)
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        screen.composer.set_text("will fail")
+        await pilot.pause()
+        await pilot.press("enter")
+        for _ in range(80):
+            await pilot.pause()
+            if service.send_attempts and screen.composer.text == "will fail":
+                break
+        assert service.send_attempts == 1
+        assert screen.composer.text == "will fail"
+        assert len(screen.chat_view.history) == 1
+
+
+@pytest.mark.asyncio
+async def test_queued_sends_keep_order(tmp_path: Path) -> None:
+    service = OrderedSendService()
+    app = TgCliApp(config=_login_config(tmp_path), service=service)
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        screen.composer.set_text("first")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        screen.composer.set_text("second")
+        await pilot.pause()
+        await pilot.press("enter")
+        for _ in range(80):
+            await pilot.pause()
+            if len(service.order) == 2:
+                break
+        assert service.order == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_prepend_deduplicates_and_merges_date_separator(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=FakeService())
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        view = screen.chat_view
+        chat = screen._current_chat
+        assert chat is not None
+        existing = view.history[0]
+        older = Message(
+            id=0,
+            text="older",
+            out=False,
+            date=existing.date,
+            sender_name="Friend",
+        )
+        duplicate = Message(
+            id=1,
+            text="duplicate",
+            out=False,
+            date=existing.date,
+            sender_name="Friend",
+        )
+        await view.prepend_messages([older, duplicate], True, chat.id)
+        await pilot.pause()
+        assert [message.id for message in view.history] == [0, 1]
+        assert [message.text for message in view.history] == ["older", "hello"]
+        separators = [
+            child
+            for child in view.scroll.children
+            if child.has_class("date-separator")
+        ]
+        assert len(separators) == 1
+
+
+@pytest.mark.asyncio
+async def test_login_f5_reconnects_in_code_step(tmp_path: Path) -> None:
+    service = RetryInCodeService()
+    app = TgCliApp(config=_login_config(tmp_path), service=service)
+    async with app.run_test(size=(120, 40)) as pilot:
+        for _ in range(80):
+            await pilot.pause()
+            if isinstance(app.screen, LoginScreen) and app.screen._state == "phone":
+                break
+        assert isinstance(app.screen, LoginScreen)
+        await pilot.press("1", "2", "3")
+        await pilot.press("enter")
+        for _ in range(80):
+            await pilot.pause()
+            if app.screen._state == "code":
+                break
+        assert app.screen._state == "code"
+        await pilot.press("f5")
+        for _ in range(80):
+            await pilot.pause()
+            if isinstance(app.screen, MainScreen):
+                break
+        assert isinstance(app.screen, MainScreen)
+        assert service.connect_calls == 2
+        assert service.resets == 1

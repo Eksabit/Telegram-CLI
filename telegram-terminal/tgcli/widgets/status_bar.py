@@ -26,18 +26,24 @@ class StatusBar(Static):
     def update_status(
         self,
         *,
-        connected: bool = True,
+        connected: bool | None = None,
         user: str = "",
         chat: str = "",
         unread: int = 0,
         hint: str | None = None,
     ) -> None:
-        self._connected = connected
+        if connected is not None:
+            self._connected = connected
         self._user = user
         self._chat = chat
         self._unread = unread
         self._hint = hint
         self._refresh()
+
+    def set_connected(self, connected: bool) -> None:
+        if self._connected != connected:
+            self._connected = connected
+            self._refresh()
 
     def refresh_theme(self) -> None:
         self._refresh()

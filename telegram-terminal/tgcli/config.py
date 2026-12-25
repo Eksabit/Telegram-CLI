@@ -13,6 +13,8 @@ from typing import Any
 from dotenv import dotenv_values
 from platformdirs import user_config_dir, user_log_dir
 
+logger = logging.getLogger("tgcli.config")
+
 APP_NAME = "tgcli"
 
 #: Theme used on first launch and after migrating older settings.
@@ -38,16 +40,37 @@ class Settings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Settings":
+        defaults = cls()
         known = {name for name in cls.__dataclass_fields__}
         values = {key: value for key, value in data.items() if key in known}
+
+        # Invalid JSON types should never break the UI on startup.
+        raw_version = values.get("version", 0)
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            raw_version = 0
+        if isinstance(values.get("language"), str):
+            values["language"] = values["language"].strip() or defaults.language
+        else:
+            values.pop("language", None)
+        if isinstance(values.get("theme"), str):
+            values["theme"] = values["theme"].strip() or defaults.theme
+        else:
+            values.pop("theme", None)
+        if not isinstance(values.get("download_dir"), str):
+            values.pop("download_dir", None)
+        last_chat_id = values.get("last_chat_id")
+        if last_chat_id is not None and (
+            isinstance(last_chat_id, bool) or not isinstance(last_chat_id, int)
+        ):
+            values.pop("last_chat_id", None)
 
         # Settings written before theme support used Textual's default dark
         # theme, which clashed with the classic blue TUI. Treat that value as
         # "not chosen yet" and switch those users to the classic theme once.
-        if values.get("version", 0) < SETTINGS_VERSION:
+        if raw_version < SETTINGS_VERSION:
             if values.get("theme") in (None, "textual-dark"):
                 values["theme"] = DEFAULT_THEME
-            values["version"] = SETTINGS_VERSION
+        values["version"] = SETTINGS_VERSION
 
         return cls(**values)
 
@@ -64,11 +87,25 @@ class Config:
     project_root: Path | None
 
     def save_settings(self) -> None:
-        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-        self.settings_path.write_text(
+        _atomic_write_text(
+            self.settings_path,
             json.dumps(asdict(self.settings), ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write a small config file atomically so a crash cannot corrupt it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _candidate_dirs() -> list[Path]:
@@ -111,19 +148,24 @@ def load_settings(path: Path) -> Settings:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        logger.warning("could not read settings file %s; using defaults", path)
         return Settings()
     if not isinstance(data, dict):
+        logger.warning("settings file %s does not contain an object; using defaults", path)
         return Settings()
+    raw_version = data.get("version", 0)
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+        raw_version = 0
     settings = Settings.from_dict(data)
-    if data.get("version", 0) < SETTINGS_VERSION:
+    if raw_version < SETTINGS_VERSION:
         # Persist the migration so the next launch doesn't repeat it.
         try:
-            path.write_text(
+            _atomic_write_text(
+                path,
                 json.dumps(asdict(settings), ensure_ascii=False, indent=2),
-                encoding="utf-8",
             )
         except OSError:
-            pass
+            logger.debug("could not persist settings migration", exc_info=True)
     return settings
 
 
@@ -153,10 +195,10 @@ def load_config(
 
     def get(key: str) -> str | None:
         value = os.environ.get(key)
-        if value:
-            return value
+        if value and value.strip():
+            return value.strip()
         value = values.get(key)
-        return value.strip() if isinstance(value, str) else None
+        return value.strip() if isinstance(value, str) and value.strip() else None
 
     api_id_raw = get("API_ID")
     api_hash = get("API_HASH")
@@ -170,6 +212,8 @@ def load_config(
         api_id = int(api_id_raw)
     except ValueError as exc:
         raise ConfigError("API_ID должен быть числом") from exc
+    if api_id <= 0:
+        raise ConfigError("API_ID должен быть положительным числом")
 
     session_name = get("SESSION_NAME") or "session"
     base_dir = resolved_env.parent if resolved_env else Path.cwd()

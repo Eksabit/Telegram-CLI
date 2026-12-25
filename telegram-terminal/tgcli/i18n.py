@@ -6,15 +6,6 @@ from typing import Any
 
 STRINGS: dict[str, dict[str, str]] = {
     "ru": {
-        "app_title": "TG CLI",
-        "app_subtitle": "Терминальный клиент Telegram",
-        "menu_file": "Файл",
-        "menu_edit": "Правка",
-        "menu_view": "Вид",
-        "menu_go": "Переход",
-        "menu_commands": "Команды",
-        "menu_options": "Настройки",
-        "menu_help": "Помощь",
         "connecting": "Подключение к Telegram…",
         "connected": "Подключено",
         "disconnected": "Нет соединения",
@@ -46,7 +37,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "no_search_results": "Ничего не найдено",
         "no_chat_selected": "Выберите чат",
         "no_messages": "Сообщений нет",
-        "loading": "Загрузка…",
         "loading_chats": "Загрузка чатов…",
         "loading_history": "Загрузка сообщений…",
         "load_older": "Загрузить ещё",
@@ -88,46 +78,53 @@ STRINGS: dict[str, dict[str, str]] = {
         "error": "Ошибка",
         "error_no_peer": "Чат не выбран",
         "error_send": "Не удалось отправить сообщение",
-        "error_load": "Не удалось загрузить данные",
-        "error_network": "Ошибка сети",
+        "error_bad_phone": "Неверный номер телефона",
+        "error_bad_code": "Неверный код подтверждения",
+        "error_code_expired": "Код подтверждения истёк",
+        "error_bad_password": "Неверный пароль двухфакторной аутентификации",
+        "error_session_invalid": "Сессия недействительна. Удалите файл сессии и войдите заново",
+        "error_session_locked": (
+            "Файл сессии занят другим процессом. Закройте второй экземпляр tgcli "
+            "и повторите попытку."
+        ),
+        "error_request_code_first": "Сначала запросите код подтверждения",
+        "error_password_needed": "Требуется пароль двухфакторной аутентификации",
+        "error_me_unavailable": "Не удалось получить данные пользователя",
+        "error_no_connection": (
+            "Нет соединения с Telegram. Проверьте сеть, VPN или прокси "
+            "и повторите попытку."
+        ),
+        "error_rpc": "Ошибка Telegram: {error}",
         "flood_wait": "Слишком много запросов. Подождите {seconds} сек.",
         "help_title": "Помощь",
         "help_text": (
             "Навигация\n"
             "  Tab / Shift+Tab   переключение панелей\n"
-            "  ↑ / ↓ или j / k   выбор чата\n"
+            "  ↑ / ↓ или j / k   выбор чата в списке\n"
             "  Enter             открыть чат / отправить\n"
+            "  Shift+Enter       новая строка в поле ввода\n"
             "  Esc               закрыть окно\n\n"
             "Действия\n"
             "  F1                помощь\n"
             "  F2                фокус на список чатов\n"
             "  F3                фокус на поле ввода\n"
-            "  F5 / Ctrl+R       обновить список чатов\n"
+            "  F5 / Ctrl+R       обновить чаты (открытый чат сохраняется)\n"
             "  F6 / Ctrl+F       поиск чатов\n"
             "  F10 / Ctrl+Q      выход\n"
             "  Ctrl+P            командная палитра\n\n"
-            "Совет: Shift+Enter вставляет новую строку в поле ввода."
+            "Подсказки\n"
+            "  • у каждого чата свой черновик сообщения\n"
+            "  • сообщения отправляются по очереди\n"
+            "  • на экране входа F5 повторяет подключение\n"
+            "  • Ctrl+P → Theme меняет тему интерфейса"
         ),
         "close": "Закрыть",
         "reload": "Обновить",
         "quit": "Выход",
-        "command_palette": "Команды",
         "status_hint": "Ctrl+P — команды",
-        "messages": "сообщений",
-        "members": "участников",
         "connection_lost": "Соединение потеряно",
-        "retry": "Повторить",
     },
     "en": {
-        "app_title": "TG CLI",
-        "app_subtitle": "Terminal Telegram client",
-        "menu_file": "File",
-        "menu_edit": "Edit",
-        "menu_view": "View",
-        "menu_go": "Go",
-        "menu_commands": "Commands",
-        "menu_options": "Options",
-        "menu_help": "Help",
         "connecting": "Connecting to Telegram…",
         "connected": "Connected",
         "disconnected": "Disconnected",
@@ -159,7 +156,6 @@ STRINGS: dict[str, dict[str, str]] = {
         "no_search_results": "Nothing found",
         "no_chat_selected": "Select a chat",
         "no_messages": "No messages",
-        "loading": "Loading…",
         "loading_chats": "Loading chats…",
         "loading_history": "Loading messages…",
         "load_older": "Load older",
@@ -201,35 +197,51 @@ STRINGS: dict[str, dict[str, str]] = {
         "error": "Error",
         "error_no_peer": "No chat selected",
         "error_send": "Could not send the message",
-        "error_load": "Could not load data",
-        "error_network": "Network error",
+        "error_bad_phone": "Invalid phone number",
+        "error_bad_code": "Invalid confirmation code",
+        "error_code_expired": "Confirmation code expired",
+        "error_bad_password": "Invalid two-factor authentication password",
+        "error_session_invalid": "Session is invalid. Delete the session file and sign in again",
+        "error_session_locked": (
+            "The session file is locked by another process. Close the second "
+            "tgcli instance and try again."
+        ),
+        "error_request_code_first": "Request a confirmation code first",
+        "error_password_needed": "Two-factor authentication password required",
+        "error_me_unavailable": "Could not load user profile",
+        "error_no_connection": (
+            "No connection to Telegram. Check your network, VPN or proxy "
+            "and try again."
+        ),
+        "error_rpc": "Telegram error: {error}",
         "flood_wait": "Too many requests. Wait {seconds} sec.",
         "help_title": "Help",
         "help_text": (
             "Navigation\n"
             "  Tab / Shift+Tab   switch panes\n"
-            "  ↑ / ↓ or j / k    select chat\n"
+            "  ↑ / ↓ or j / k    select chat in the list\n"
             "  Enter             open chat / send\n"
+            "  Shift+Enter       new line in the composer\n"
             "  Esc               close window\n\n"
             "Actions\n"
             "  F1                help\n"
             "  F2                focus chat list\n"
             "  F3                focus message input\n"
-            "  F5 / Ctrl+R       reload chat list\n"
+            "  F5 / Ctrl+R       reload chats (keeps the open chat)\n"
             "  F6 / Ctrl+F       search chats\n"
             "  F10 / Ctrl+Q      quit\n"
             "  Ctrl+P            command palette\n\n"
-            "Tip: Shift+Enter inserts a new line in the composer."
+            "Tips\n"
+            "  • each chat keeps its own message draft\n"
+            "  • messages are sent one by one in order\n"
+            "  • F5 on the login screen retries the connection\n"
+            "  • Ctrl+P → Theme switches the interface theme"
         ),
         "close": "Close",
         "reload": "Reload",
         "quit": "Quit",
-        "command_palette": "Commands",
         "status_hint": "Ctrl+P — commands",
-        "messages": "messages",
-        "members": "members",
         "connection_lost": "Connection lost",
-        "retry": "Retry",
     },
 }
 

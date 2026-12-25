@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ class TgCliApp(App):
         super().__init__()
         self.config = config or load_config(session_path=session_path)
         setup_logging(self.config.log_dir)
+        self._disconnect_started = False
         logger.info("using session file %s", self.config.session_path)
         self.i18n = I18N(language or self.config.settings.language)
         self.service = service or TelegramService(self.config)
@@ -91,10 +93,24 @@ class TgCliApp(App):
     def action_help(self) -> None:
         self.push_screen(HelpScreen())
 
+    async def action_quit(self) -> None:
+        """Disconnect cleanly before leaving the alternate screen."""
+        if not self._disconnect_started:
+            self._disconnect_started = True
+            try:
+                await asyncio.wait_for(self.service.disconnect(), timeout=5)
+            except Exception:
+                logger.debug("disconnect on quit failed", exc_info=True)
+        self.exit()
+
     def on_unmount(self) -> None:
+        if self._disconnect_started:
+            return
+        self._disconnect_started = True
         try:
-            # Pass the bound method (not a coroutine) so no coroutine is left
-            # un-awaited if the worker never gets a chance to start.
+            # Fallback for exits that bypass action_quit (signals, test
+            # contexts). Pass the bound method, not a coroutine, so no
+            # coroutine is left un-awaited if the worker never starts.
             self.run_worker(
                 self.service.disconnect,
                 group="shutdown",

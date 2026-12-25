@@ -60,6 +60,10 @@ class Composer(Vertical):
         return self.query_one("#composer-input", MessageInput)
 
     @property
+    def text(self) -> str:
+        return self.input.text
+
+    @property
     def hint(self) -> Static:
         return self.query_one("#composer-hint", Static)
 
@@ -76,10 +80,11 @@ class Composer(Vertical):
         )
         self.hint.update(self.t("composer_hint") if enabled else "")
 
-    def set_text(self, text: str) -> None:
+    def set_text(self, text: str, *, focus: bool = True) -> None:
         self.input.text = text
         self.input.cursor_location = self.input.document.end
-        self.input.focus()
+        if focus:
+            self.input.focus()
 
     def focus_input(self) -> None:
         if self._enabled:

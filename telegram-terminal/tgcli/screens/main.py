@@ -1,21 +1,25 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 
-from ..messages import IncomingMessage
+from ..messages import ConnectionChanged, IncomingMessage
 from ..telegram.models import Chat, Incoming, truncate
 from ..telegram.service import TelegramError
 from ..widgets import (
     ChatView,
     Composer,
     KeyBar,
-    MenuBar,
     Sidebar,
     StatusBar,
 )
+
+logger = logging.getLogger("tgcli.main")
 
 
 class MainScreen(Screen):
@@ -35,6 +39,11 @@ class MainScreen(Screen):
         self._current_chat: Chat | None = None
         self._oldest_id: int | None = None
         self._has_more = True
+        self._drafts: dict[int, str] = {}
+        self._incoming_queue: asyncio.Queue[Incoming] = asyncio.Queue()
+        self._send_queue: asyncio.Queue[tuple[Chat, str]] = asyncio.Queue()
+        self._pending_sends = 0
+        self._was_connected: bool | None = None
 
     @property
     def t(self):
@@ -57,17 +66,12 @@ class MainScreen(Screen):
         return self.query_one("#status-bar", StatusBar)
 
     @property
-    def menu_bar(self) -> MenuBar:
-        return self.query_one("#menu-bar", MenuBar)
-
-    @property
     def chat_panel(self) -> Vertical:
         return self.query_one("#chat-panel", Vertical)
 
     def compose(self) -> ComposeResult:
         t = self.app.i18n
         with Vertical(id="main"):
-            yield MenuBar(t, id="menu-bar")
             with Horizontal(id="body"):
                 yield Sidebar(t, id="sidebar")
                 with Vertical(id="chat-panel"):
@@ -88,15 +92,74 @@ class MainScreen(Screen):
 
     def on_mount(self) -> None:
         self.chat_panel.border_title = f" {self.t('panel_messages')} "
-        self.app.service.set_message_handler(self._service_message)
+        service = self.app.service
+        service.set_message_handler(self._service_message)
+        setter = getattr(service, "set_connection_handler", None)
+        if callable(setter):
+            setter(self._service_connection_changed)
+        connected = True
+        checker = getattr(service, "is_connected", None)
+        if callable(checker):
+            try:
+                connected = bool(checker())
+            except Exception:
+                connected = True
+        self._was_connected = connected
+        self.status_bar.update_status(user=self._user_name(), connected=connected)
         self._refresh_status()
+        self.run_worker(self._consume_incoming(), group="incoming", exclusive=True)
+        self.run_worker(self._consume_send_queue(), group="send", exclusive=True)
         self.run_worker(self._load_dialogs(), group="dialogs", exclusive=True)
 
     async def _service_message(self, incoming: Incoming) -> None:
         self.app.post_message(IncomingMessage(incoming))
 
     def handle_incoming(self, incoming: Incoming) -> None:
-        self.run_worker(self._apply_incoming(incoming), group="incoming")
+        self._incoming_queue.put_nowait(incoming)
+
+    def _service_connection_changed(self, connected: bool) -> None:
+        if self.is_mounted:
+            self.post_message(ConnectionChanged(connected))
+
+    def on_connection_changed(self, event: ConnectionChanged) -> None:
+        previous = self._was_connected
+        self._was_connected = event.connected
+        self.status_bar.set_connected(event.connected)
+        if not event.connected and previous is not False:
+            self.app.notify(
+                self.t("connection_lost"),
+                title=self.t("error"),
+                severity="warning",
+            )
+
+    async def _consume_incoming(self) -> None:
+        """Apply live Telegram updates sequentially to preserve their order."""
+        while True:
+            incoming = await self._incoming_queue.get()
+            try:
+                await self._apply_incoming(incoming)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("failed to apply incoming message")
+            finally:
+                self._incoming_queue.task_done()
+
+    async def _consume_send_queue(self) -> None:
+        """Send queued messages one by one so they keep their order."""
+        while True:
+            chat, text = await self._send_queue.get()
+            try:
+                await self._send(chat, text)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("failed to send queued message")
+            finally:
+                self._send_queue.task_done()
+                self._pending_sends = max(0, self._pending_sends - 1)
+                if self._pending_sends == 0 and self.composer.is_mounted:
+                    self.composer.set_sending(False)
 
     async def _load_dialogs(self) -> None:
         self.status_bar.update_status(
@@ -109,11 +172,45 @@ class MainScreen(Screen):
             self.app.notify(str(exc), title=self.t("error"), severity="error")
             self.status_bar.update_status(user=self._user_name())
             return
+        except Exception:
+            logger.exception("unexpected iter_dialogs failure")
+            self.app.notify(
+                self.t("error"), title=self.t("error"), severity="error"
+            )
+            self.status_bar.update_status(user=self._user_name())
+            return
 
         await self.sidebar.set_chats(chats)
         if not chats:
-            self.status_bar.update_status(user=self._user_name(), hint=self.t("no_chats"))
+            if self._current_chat is None:
+                self.status_bar.update_status(
+                    user=self._user_name(), hint=self.t("no_chats")
+                )
+            else:
+                self._refresh_status()
             return
+
+        current = self._current_chat
+        if current is not None:
+            fresh = next((chat for chat in chats if chat.id == current.id), None)
+            if fresh is not None:
+                # Reloading dialogs must not reopen the current chat and reset
+                # its loaded history, scroll position or composer draft.
+                self._current_chat = fresh
+                self.chat_panel.border_title = f" {truncate(fresh.title, 44)} "
+                await self.chat_view.update_chat_meta(fresh)
+                await self.sidebar.set_active(fresh.id)
+                self.composer.set_enabled(True)
+                self.status_bar.update_status(
+                    user=self._user_name(),
+                    chat=fresh.title,
+                    unread=fresh.unread,
+                )
+                if fresh.unread:
+                    self.run_worker(
+                        self._mark_read(fresh), group="read", exclusive=True
+                    )
+                return
 
         target = self.app.config.settings.last_chat_id
         selected = await self.sidebar.select_chat_by_id(target)
@@ -125,6 +222,23 @@ class MainScreen(Screen):
         self.run_worker(self._open_chat(event.chat), group="chat", exclusive=True)
 
     async def _open_chat(self, chat: Chat) -> None:
+        previous = self._current_chat
+        if (
+            previous is not None
+            and previous.id == chat.id
+            and self.chat_view.history
+        ):
+            self.composer.set_enabled(True)
+            self.composer.focus_input()
+            return
+        switching = previous is None or previous.id != chat.id
+        if switching and previous is not None:
+            draft = self.composer.text
+            if draft.strip():
+                self._drafts[previous.id] = draft
+            else:
+                self._drafts.pop(previous.id, None)
+
         self._current_chat = chat
         self._oldest_id = None
         self._has_more = True
@@ -133,6 +247,8 @@ class MainScreen(Screen):
         self.chat_panel.border_title = f" {truncate(chat.title, 44)} "
         await self.chat_view.show_chat(chat)
         self.composer.set_enabled(True)
+        if switching:
+            self.composer.set_text(self._drafts.pop(chat.id, ""), focus=False)
         self.composer.focus_input()
         self.status_bar.update_status(
             user=self._user_name(),
@@ -143,7 +259,7 @@ class MainScreen(Screen):
         try:
             self.app.config.save_settings()
         except OSError:
-            pass
+            logger.debug("could not save last chat", exc_info=True)
 
         self.run_worker(self._mark_read(chat), group="read", exclusive=True)
         await self._load_history(chat)
@@ -189,22 +305,38 @@ class MainScreen(Screen):
     async def on_composer_message_submitted(
         self, event: Composer.MessageSubmitted
     ) -> None:
-        self.run_worker(self._send(event.text), group="send")
-
-    async def _send(self, text: str) -> None:
         chat = self._current_chat
         if chat is None:
-            self.app.notify(self.t("error_no_peer"), title=self.t("error"), severity="warning")
+            self.app.notify(
+                self.t("error_no_peer"),
+                title=self.t("error"),
+                severity="warning",
+            )
             return
+        self._drafts.pop(chat.id, None)
+        self._pending_sends += 1
         self.composer.set_sending(True)
+        self._send_queue.put_nowait((chat, event.text))
+
+    def _restore_failed_text(self, chat_id: int, text: str) -> None:
+        current = self._current_chat
+        if current is not None and current.id == chat_id:
+            current_text = self.composer.text
+            if not current_text.strip():
+                self.composer.set_text(text)
+            else:
+                self.composer.set_text(text + "\n" + current_text, focus=False)
+            return
+        existing = self._drafts.get(chat_id, "")
+        self._drafts[chat_id] = text if not existing else text + "\n" + existing
+
+    async def _send(self, chat: Chat, text: str) -> None:
         try:
             message = await self.app.service.send_message(chat.id, text)
         except TelegramError as exc:
             self.app.notify(str(exc), title=self.t("error_send"), severity="error")
-            self.composer.set_text(text)
+            self._restore_failed_text(chat.id, text)
             return
-        finally:
-            self.composer.set_sending(False)
 
         await self.sidebar.touch_chat(
             chat, message.preview_text(t=self.t), message.date
@@ -254,7 +386,6 @@ class MainScreen(Screen):
         return me.display_name if me else ""
 
     def _refresh_status(self) -> None:
-        self.menu_bar.set_user(self._user_name())
         self.status_bar.update_status(
             user=self._user_name(),
             chat=self._current_chat.title if self._current_chat else "",

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 import tgcli.config as config_module
 from tgcli.config import load_config
 
@@ -131,4 +133,58 @@ def test_explicit_theme_is_kept_after_migration(tmp_path: Path) -> None:
     settings = config_module.load_settings(settings_path)
 
     assert settings.theme == "textual-dark"
+
+
+def test_atomic_settings_save_leaves_no_temp_files(tmp_path: Path) -> None:
+    settings_path = tmp_path / "config" / "settings.json"
+    settings = config_module.Settings(last_chat_id=7)
+    config = config_module.Config(
+        api_id=1,
+        api_hash="x",
+        session_path=tmp_path / "session.session",
+        env_path=tmp_path / ".env",
+        settings=settings,
+        settings_path=settings_path,
+        log_dir=tmp_path / "logs",
+        project_root=tmp_path,
+    )
+
+    config.save_settings()
+
+    assert settings_path.is_file()
+    assert list(settings_path.parent.glob(".*.tmp")) == []
+    assert config_module.load_settings(settings_path).last_chat_id == 7
+
+
+def test_corrupt_settings_are_not_destroyed(tmp_path: Path) -> None:
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text("{broken json", encoding="utf-8")
+
+    settings = config_module.load_settings(settings_path)
+
+    assert settings == config_module.Settings()
+    assert settings_path.read_text(encoding="utf-8") == "{broken json"
+
+
+def test_invalid_settings_types_fall_back_to_defaults(tmp_path: Path) -> None:
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        '{"version": "bad", "language": 123, "theme": null, '
+        '"last_chat_id": "abc", "download_dir": 5}',
+        encoding="utf-8",
+    )
+
+    settings = config_module.load_settings(settings_path)
+
+    assert settings == config_module.Settings()
+
+
+def test_negative_api_id_is_rejected(tmp_path: Path, monkeypatch) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text("API_ID=-5\nAPI_HASH=x\n", encoding="utf-8")
+    for key in ("API_ID", "API_HASH", "SESSION_NAME"):
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(config_module.ConfigError, match="положительным"):
+        config_module.load_config(env_path)
 

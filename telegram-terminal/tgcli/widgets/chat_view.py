@@ -24,6 +24,9 @@ from .theme import theme_color
 class ChatView(Vertical):
     """Message history for the selected chat."""
 
+    #: Maximum messages kept mounted in one chat view.
+    MAX_HISTORY = 500
+
     class LoadOlder(Message):
         """Posted when the user asks for older messages."""
 
@@ -77,10 +80,19 @@ class ChatView(Vertical):
             # A live message may have arrived while the history was loading;
             # keep it instead of dropping it when the fetched page is applied.
             fetched = {message.id for message in messages}
-            live = [message for message in self._history if message.id not in fetched]
+            merged = {
+                message.id: message
+                for message in self._history
+                if message.id not in fetched
+            }
+            merged.update({message.id: message for message in messages})
+            ordered = [merged[message_id] for message_id in sorted(merged)]
+            trimmed = len(ordered) > self.MAX_HISTORY
+            if trimmed:
+                ordered = ordered[-self.MAX_HISTORY :]
             self._chat = chat
-            self._history = sorted([*messages, *live], key=lambda item: item.id)
-            self._has_more = has_more
+            self._history = ordered
+            self._has_more = has_more and not trimmed
             self._update_header(chat)
             await self._render_messages(empty_text=self.t("no_messages"))
             self.scroll.scroll_end(animate=False)
@@ -102,6 +114,13 @@ class ChatView(Vertical):
                 local_time(self._history[-1].date).date() if self._history else None
             )
             self._history.append(message)
+            if len(self._history) > self.MAX_HISTORY:
+                self._history = self._history[-self.MAX_HISTORY :]
+                self._has_more = False
+                await self._render_messages(empty_text=self.t("no_messages"))
+                if at_end:
+                    self.scroll.scroll_end(animate=False)
+                return
 
             widgets: list[Static] = []
             if previous_date != local_time(message.date).date():
@@ -124,11 +143,75 @@ class ChatView(Vertical):
                 self._has_more = False
                 self._update_load_button()
                 return
+            if len(self._history) >= self.MAX_HISTORY:
+                self._has_more = False
+                self._update_load_button()
+                return
+
+            existing_ids = {message.id for message in self._history}
+            fresh: list[ChatMessage] = []
+            seen: set[int] = set()
+            for message in older:
+                if message.id in existing_ids or message.id in seen:
+                    continue
+                seen.add(message.id)
+                fresh.append(message)
+            if not fresh:
+                self._has_more = False
+                self._update_load_button()
+                return
+            fresh.sort(key=lambda item: item.id)
+
+            available = self.MAX_HISTORY - len(self._history)
+            trimmed = len(fresh) > available
+            if trimmed:
+                fresh = fresh[-available:]
+
+            if not self._history:
+                self._history = fresh
+                self._has_more = has_more and not trimmed
+                await self._render_messages(empty_text=self.t("no_messages"))
+                return
+
             old_height = self.scroll.virtual_size.height
             old_scroll = self.scroll.scroll_y
-            self._history = sorted([*older, *self._history], key=lambda item: item.id)
-            self._has_more = has_more
-            await self._render_messages(empty_text=self.t("no_messages"))
+            first_child = self.scroll.children[0] if self.scroll.children else None
+
+            # If the older page ends on the same day as the current top
+            # message, the existing leading date separator is now duplicated.
+            last_new_date = local_time(fresh[-1].date).date()
+            first_old_date = local_time(self._history[0].date).date()
+            if (
+                last_new_date == first_old_date
+                and first_child is not None
+                and first_child.has_class("date-separator")
+            ):
+                await first_child.remove()
+                first_child = (
+                    self.scroll.children[0] if self.scroll.children else None
+                )
+
+            widgets: list[Static] = []
+            previous_date = None
+            for message in fresh:
+                message_date = local_time(message.date).date()
+                if previous_date != message_date:
+                    separator = format_date_label(message.date, self.t)
+                    widgets.append(
+                        Static(f"── {separator} ──", classes="date-separator")
+                    )
+                    previous_date = message_date
+                widgets.append(MessageWidget(message, self.t))
+
+            self._history = sorted(
+                [*fresh, *self._history], key=lambda item: item.id
+            )
+            self._has_more = has_more and not trimmed
+            if first_child is not None:
+                await self.scroll.mount_all(widgets, before=first_child)
+            else:
+                await self.scroll.mount_all(widgets)
+            self._update_load_button()
             self.call_after_refresh(self._restore_scroll, old_scroll, old_height)
 
     def _restore_scroll(self, old_scroll: float, old_height: int) -> None:

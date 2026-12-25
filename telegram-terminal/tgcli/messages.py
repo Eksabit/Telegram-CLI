@@ -13,3 +13,11 @@ class IncomingMessage(TextualMessage):
     def __init__(self, incoming: Incoming) -> None:
         super().__init__()
         self.incoming = incoming
+
+
+class ConnectionChanged(TextualMessage):
+    """Posted to the app when Telegram connection state changes."""
+
+    def __init__(self, connected: bool) -> None:
+        super().__init__()
+        self.connected = connected

@@ -56,3 +56,11 @@ def test_date_formatting() -> None:
     yesterday = now - timedelta(days=1)
     assert format_date_label(yesterday, _t) == "Вчера"
     assert format_chat_time(now, _t) == now.strftime("%H:%M")
+
+
+def test_i18n_languages_have_same_keys() -> None:
+    from tgcli.i18n import STRINGS
+
+    assert set(STRINGS["ru"]) == set(STRINGS["en"])
+    assert all(STRINGS["ru"].values())
+    assert all(STRINGS["en"].values())
