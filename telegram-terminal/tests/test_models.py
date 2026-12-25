@@ -64,3 +64,12 @@ def test_i18n_languages_have_same_keys() -> None:
     assert set(STRINGS["ru"]) == set(STRINGS["en"])
     assert all(STRINGS["ru"].values())
     assert all(STRINGS["en"].values())
+
+
+def test_fit_text_handles_terminal_cell_widths() -> None:
+    from tgcli.widgets.text_utils import fit_text
+
+    assert fit_text("short", 10) == "short"
+    assert fit_text("abcdef", 4) == "abc…"
+    assert fit_text("小明小明", 5) == "小明…"
+    assert fit_text("abc", 1) == "…"

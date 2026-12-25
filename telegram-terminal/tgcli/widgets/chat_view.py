@@ -4,6 +4,7 @@ import asyncio
 
 from rich.markup import escape
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
@@ -18,6 +19,7 @@ from ..telegram.models import (
     local_time,
 )
 from .message import MessageWidget
+from .text_utils import fit_text
 from .theme import theme_color
 
 
@@ -41,7 +43,9 @@ class ChatView(Vertical):
     def compose(self) -> ComposeResult:
         with Vertical(id="chat-header"):
             yield Static("", id="chat-subtitle")
-        yield Button(self.t("load_older"), id="load-older")
+        load_button = Button(self.t("load_older"), id="load-older")
+        load_button.display = False
+        yield load_button
         with VerticalScroll(id="messages"):
             yield Static(self.t("no_chat_selected"), id="chat-empty", classes="empty")
 
@@ -95,7 +99,7 @@ class ChatView(Vertical):
             self._has_more = has_more and not trimmed
             self._update_header(chat)
             await self._render_messages(empty_text=self.t("no_messages"))
-            self.scroll.scroll_end(animate=False)
+            self.call_after_refresh(self._scroll_to_end)
 
     async def append_message(
         self, message: ChatMessage, chat_id: int | None = None
@@ -119,8 +123,15 @@ class ChatView(Vertical):
                 self._has_more = False
                 await self._render_messages(empty_text=self.t("no_messages"))
                 if at_end:
-                    self.scroll.scroll_end(animate=False)
+                    self.call_after_refresh(self._scroll_to_end)
                 return
+
+            # The "no messages" / "loading" placeholder must disappear once a
+            # real message arrives.
+            for placeholder in [
+                child for child in self.scroll.children if child.has_class("empty")
+            ]:
+                await placeholder.remove()
 
             widgets: list[Static] = []
             if previous_date != local_time(message.date).date():
@@ -129,7 +140,7 @@ class ChatView(Vertical):
             widgets.append(MessageWidget(message, self.t))
             await self.scroll.mount_all(widgets)
             if at_end:
-                self.scroll.scroll_end(animate=False)
+                self.call_after_refresh(self._scroll_to_end)
 
     async def prepend_messages(
         self, older: list[ChatMessage], has_more: bool, chat_id: int | None = None
@@ -226,10 +237,22 @@ class ChatView(Vertical):
             parts.append(f"@{chat.username}")
         if chat.unread:
             parts.append(f"{chat.unread} {self.t('unread')}")
+        subtitle = self.query_one("#chat-subtitle", Static)
+        width = subtitle.size.width
+        if width <= 0:
+            width = max(10, self.size.width - 2) if self.size.width else 80
+        label = fit_text(" · ".join(parts), width)
         color = theme_color(self, "tui-title")
-        self.query_one("#chat-subtitle", Static).update(
-            Text.from_markup(f"[{color}]" + escape(" · ".join(parts)) + f"[/{color}]")
+        subtitle.update(
+            Text.from_markup(f"[{color}]" + escape(label) + f"[/{color}]")
         )
+
+    def _scroll_to_end(self) -> None:
+        self.scroll.scroll_end(animate=False)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self._chat is not None and self.is_mounted:
+            self._update_header(self._chat)
 
     def refresh_theme(self) -> None:
         """Re-render Rich text after the app theme changed."""

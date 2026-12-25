@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 
 from ..messages import ConnectionChanged, IncomingMessage
-from ..telegram.models import Chat, Incoming, truncate
+from ..telegram.models import Chat, Incoming
 from ..telegram.service import TelegramError
 from ..widgets import (
     ChatView,
@@ -18,6 +19,7 @@ from ..widgets import (
     Sidebar,
     StatusBar,
 )
+from ..widgets.text_utils import fit_text
 
 logger = logging.getLogger("tgcli.main")
 
@@ -44,6 +46,7 @@ class MainScreen(Screen):
         self._send_queue: asyncio.Queue[tuple[Chat, str]] = asyncio.Queue()
         self._pending_sends = 0
         self._was_connected: bool | None = None
+        self._sidebar_width = 0
 
     @property
     def t(self):
@@ -106,10 +109,40 @@ class MainScreen(Screen):
                 connected = True
         self._was_connected = connected
         self.status_bar.update_status(user=self._user_name(), connected=connected)
+        self._apply_responsive_layout()
         self._refresh_status()
         self.run_worker(self._consume_incoming(), group="incoming", exclusive=True)
         self.run_worker(self._consume_send_queue(), group="send", exclusive=True)
         self.run_worker(self._load_dialogs(), group="dialogs", exclusive=True)
+
+    @staticmethod
+    def _sidebar_width_for(screen_width: int) -> int:
+        if screen_width >= 100:
+            return 38
+        if screen_width >= 80:
+            return 34
+        if screen_width >= 64:
+            return 28
+        return max(20, screen_width // 3)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self) -> None:
+        width = self._sidebar_width_for(self.app.size.width)
+        if width != self._sidebar_width and self.sidebar.is_mounted:
+            self._sidebar_width = width
+            self.sidebar.styles.width = width
+        self._update_chat_title()
+
+    def _update_chat_title(self) -> None:
+        if self._current_chat is None:
+            return
+        panel_width = max(10, self.app.size.width - self._sidebar_width)
+        budget = max(8, panel_width - 6)
+        self.chat_panel.border_title = (
+            f" {fit_text(self._current_chat.title, budget)} "
+        )
 
     async def _service_message(self, incoming: Incoming) -> None:
         self.app.post_message(IncomingMessage(incoming))
@@ -197,7 +230,7 @@ class MainScreen(Screen):
                 # Reloading dialogs must not reopen the current chat and reset
                 # its loaded history, scroll position or composer draft.
                 self._current_chat = fresh
-                self.chat_panel.border_title = f" {truncate(fresh.title, 44)} "
+                self._update_chat_title()
                 await self.chat_view.update_chat_meta(fresh)
                 await self.sidebar.set_active(fresh.id)
                 self.composer.set_enabled(True)
@@ -244,7 +277,7 @@ class MainScreen(Screen):
         self._has_more = True
 
         self.app.sub_title = chat.title
-        self.chat_panel.border_title = f" {truncate(chat.title, 44)} "
+        self._update_chat_title()
         await self.chat_view.show_chat(chat)
         self.composer.set_enabled(True)
         if switching:

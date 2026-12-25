@@ -4,9 +4,10 @@ import asyncio
 import logging
 
 from rich.markup import escape
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Button, Input, Static
 
@@ -46,7 +47,7 @@ class LoginScreen(Screen):
 
     def compose(self) -> ComposeResult:
         t = self.app.i18n
-        with Vertical(id="login-box"):
+        with VerticalScroll(id="login-box"):
             yield Static(LOGO, id="login-logo")
             yield Static(
                 f"[bold]{escape(t('login_title'))}[/bold]\n[dim]{escape(t('login_caption'))}[/dim]",
@@ -70,6 +71,7 @@ class LoginScreen(Screen):
 
     def on_mount(self) -> None:
         self.query_one("#login-box").border_title = f" {self.app.i18n('login_border')} "
+        self._apply_responsive_layout()
         # Keep the phone field editable while the connection is being
         # established: a slow/blocked network must never leave the user
         # staring at a disabled input with no way to type.
@@ -77,6 +79,17 @@ class LoginScreen(Screen):
         self._set_status(self.app.i18n("connecting"))
         self.input.focus()
         self.run_worker(self._connect(), group="login-connect", exclusive=True)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self) -> None:
+        """Hide the ASCII logo when there is not enough room for it."""
+        if not self.is_mounted:
+            return
+        logo = self.query_one("#login-logo", Static)
+        width, height = self.app.size
+        logo.display = width >= 58 and height >= 28
 
     @property
     def input(self) -> Input:

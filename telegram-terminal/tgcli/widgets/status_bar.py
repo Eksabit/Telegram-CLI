@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from rich.markup import escape
+from rich.cells import cell_len
 from rich.text import Text
+from textual import events
 from textual.widgets import Static
 
 from ..i18n import I18N
@@ -21,6 +22,9 @@ class StatusBar(Static):
         self._hint: str | None = None
 
     def on_mount(self) -> None:
+        self._refresh()
+
+    def on_resize(self, event: events.Resize) -> None:
         self._refresh()
 
     def update_status(
@@ -48,26 +52,83 @@ class StatusBar(Static):
     def refresh_theme(self) -> None:
         self._refresh()
 
+    def _available_width(self) -> int:
+        width = self.size.width if self.is_mounted else 0
+        if width <= 0:
+            try:
+                width = max(1, self.app.size.width - 2)
+            except Exception:
+                width = 80
+        return width
+
     def _refresh(self) -> None:
         success = theme_color(self, "tui-sender-out")
         error = theme_color(self, "tui-badge-background")
         accent = theme_color(self, "tui-title")
         muted = theme_color(self, "tui-muted")
 
-        dot = f"[{success}]●[/]" if self._connected else f"[{error}]●[/]"
         connection = (
             self.t("connected") if self._connected else self.t("disconnected")
         )
-        parts = [f"{dot} {escape(connection)}"]
-        if self._user:
-            parts.append(escape(self._user))
+        connection_text = Text()
+        connection_text.append("●", style=success if self._connected else error)
+        connection_text.append(" " + connection)
+
+        user_text = Text(self._user) if self._user else None
+        chat_text: Text | None = None
         if self._chat:
-            chat_text = f"[bold]{escape(self._chat)}[/bold]"
+            chat_text = Text(self._chat, style="bold")
             if self._unread:
-                chat_text += (
-                    f" [{accent}]· {self._unread} {escape(self.t('unread'))}[/]"
+                chat_text.append(
+                    f" · {self._unread} {self.t('unread')}", style=accent
                 )
-            parts.append(chat_text)
         hint = self._hint if self._hint is not None else self.t("status_hint")
-        parts.append(f"[{muted}]{escape(hint)}[/]")
-        self.update(Text.from_markup("  │  ".join(parts)))
+        hint_text = Text(hint, style=muted) if hint else None
+
+        parts: dict[str, Text | None] = {
+            "connection": connection_text,
+            "user": user_text,
+            "chat": chat_text,
+            "hint": hint_text,
+        }
+        available = self._available_width()
+        separator = Text("  │  ", style=muted)
+        separator_width = cell_len(separator.plain)
+
+        # Select parts by importance. The user name is decorative and may be
+        # dropped first; chat and hint are truncated with an ellipsis.
+        selected: dict[str, Text] = {}
+        used = 0
+        for key in ("connection", "hint", "chat", "user"):
+            part = parts[key]
+            if part is None or not part.plain:
+                continue
+            sep_width = separator_width if selected else 0
+            part_width = cell_len(part.plain)
+            if used + sep_width + part_width <= available:
+                selected[key] = part
+                used += sep_width + part_width
+                continue
+            if key == "user":
+                continue
+            remaining = available - used - sep_width
+            if key == "connection" or remaining >= 8:
+                if remaining <= 0:
+                    if key == "connection":
+                        continue
+                    continue
+                clipped = part.copy()
+                clipped.truncate(remaining, overflow="ellipsis")
+                if clipped.plain:
+                    selected[key] = clipped
+                    used += sep_width + cell_len(clipped.plain)
+
+        rendered = Text()
+        for key in ("connection", "user", "chat", "hint"):
+            part = selected.get(key)
+            if part is None:
+                continue
+            if rendered.plain:
+                rendered.append_text(separator)
+            rendered.append_text(part)
+        self.update(rendered)

@@ -46,6 +46,9 @@ ChatView {
 
 #chat-subtitle {
     height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
 }
 
 #load-older {
@@ -117,9 +120,11 @@ ListView > ListItem {
     padding: 0;
 }
 
-ListView > ListItem.-highlight {
-    background: $tui-selection-background;
-    color: $tui-selection-foreground;
+ListView > ListItem.-highlight,
+ListView:focus > ListItem.-highlight {
+    background: $tui-title;
+    color: $tui-panel;
+    text-style: bold;
 }
 
 .chat-item {
@@ -130,6 +135,23 @@ ListView > ListItem.-highlight {
 .chat-item.active {
     background: $tui-selection-background;
     color: $tui-selection-foreground;
+}
+
+ListView > ListItem.chat-item.active.-highlight,
+ListView:focus > ListItem.chat-item.active.-highlight {
+    background: $tui-title;
+    color: $tui-panel;
+    text-style: bold;
+}
+
+.chat-empty-item {
+    height: 1;
+    padding: 0 1;
+}
+
+.chat-empty-item .empty {
+    height: 1;
+    padding: 0;
 }
 
 .chat-row {
@@ -235,12 +257,15 @@ TextArea {
 
 LoginScreen {
     align: center middle;
+    padding: 1 2;
     background: $tui-panel;
 }
 
 #login-box {
-    width: 66;
+    width: 90%;
+    max-width: 66;
     height: auto;
+    max-height: 100%;
     padding: 1 2;
     border: double $tui-frame;
     border-title-color: $tui-title;
@@ -293,12 +318,15 @@ LoginScreen {
 
 HelpScreen {
     align: center middle;
+    padding: 1 2;
     background: $tui-panel 70%;
 }
 
 #help-box {
-    width: 76;
+    width: 90%;
+    max-width: 76;
     height: auto;
+    max-height: 100%;
     padding: 1 2;
     border: double $tui-frame;
     border-title-color: $tui-title;

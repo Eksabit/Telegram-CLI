@@ -3,7 +3,7 @@ from __future__ import annotations
 from rich.markup import escape
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
@@ -19,7 +19,7 @@ class HelpScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         t = self.app.i18n
-        with Vertical(id="help-box"):
+        with VerticalScroll(id="help-box"):
             yield Static(escape(t("help_text")), id="help-text")
             yield Button(t("close"), id="help-close", variant="primary")
 

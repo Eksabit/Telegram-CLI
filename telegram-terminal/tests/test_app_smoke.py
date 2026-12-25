@@ -6,6 +6,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
+from textual.geometry import Region
 
 from tgcli.app import TgCliApp
 from tgcli.config import Config, Settings
@@ -13,7 +15,14 @@ from tgcli.messages import IncomingMessage
 from tgcli.screens.help import HelpScreen
 from tgcli.screens.login import LoginScreen
 from tgcli.screens.main import MainScreen
-from tgcli.telegram.models import Chat, ChatKind, Incoming, Me, Message
+from tgcli.telegram.models import (
+    Chat,
+    ChatKind,
+    Incoming,
+    Me,
+    Message,
+    format_time,
+)
 from tgcli.telegram.service import TelegramError
 
 
@@ -886,3 +895,252 @@ async def test_login_f5_reconnects_in_code_step(tmp_path: Path) -> None:
         assert isinstance(app.screen, MainScreen)
         assert service.connect_calls == 2
         assert service.resets == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_empty_placeholder_disappears_after_message(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=FakeService())
+    async with app.run_test(size=(80, 24)) as pilot:
+        screen = await _boot_main(app, pilot)
+        view = screen.chat_view
+        chat = screen._current_chat
+        assert chat is not None
+
+        await view.show_chat(chat)
+        await pilot.pause()
+        assert any(child.has_class("empty") for child in view.scroll.children)
+
+        await view.set_messages(chat, [], False)
+        await pilot.pause()
+        placeholders = [child for child in view.scroll.children if child.has_class("empty")]
+        assert len(placeholders) == 1
+        assert "Сообщений нет" in str(placeholders[0].render())
+        assert view.load_button.display is False
+
+        await view.append_message(
+            Message(
+                id=50,
+                text="first",
+                out=True,
+                date=datetime.now(),
+                sender_name="Test",
+            ),
+            chat.id,
+        )
+        await pilot.pause()
+        assert not any(child.has_class("empty") for child in view.scroll.children)
+        assert any(child.has_class("message") for child in view.scroll.children)
+
+
+@pytest.mark.asyncio
+async def test_sidebar_empty_placeholder_is_visible(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=MultiChatService())
+    async with app.run_test(size=(80, 24)) as pilot:
+        screen = await _boot_main(app, pilot)
+        sidebar = screen.sidebar
+        sidebar.search_input.value = "zzz"
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert sidebar._visible_chats == []
+        item = sidebar.list_view.children[0]
+        assert item.has_class("chat-empty-item")
+        empty = item.query_one(".empty")
+        await pilot.pause()
+        assert empty.region.height == 1
+        assert item.region.y <= empty.region.y
+        assert empty.region.bottom <= item.region.bottom
+        assert "Ничего не найдено" in str(empty.render())
+
+        sidebar.search_input.value = ""
+        await sidebar.set_chats([])
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        item = sidebar.list_view.children[0]
+        empty = item.query_one(".empty")
+        assert "Чатов нет" in str(empty.render())
+        assert empty.region.bottom <= item.region.bottom
+
+
+@pytest.mark.asyncio
+async def test_sidebar_cursor_is_preserved_and_highlighted_differently(
+    tmp_path: Path,
+) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=MultiChatService())
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _boot_main(app, pilot)
+        sidebar = screen.sidebar
+        list_view = sidebar.list_view
+
+        await pilot.press("f2")
+        await pilot.press("j")
+        await pilot.pause()
+        assert list_view.index == 1
+        assert sidebar._items[10].has_class("active")
+        assert sidebar._items[11].has_class("-highlight")
+        assert not sidebar._items[11].has_class("active")
+        assert (
+            sidebar._items[10].styles.background
+            != sidebar._items[11].styles.background
+        )
+
+        await sidebar.set_unread(12, 1)
+        await pilot.pause()
+        assert list_view.index == 1
+        assert list_view.children[1].name == "11"
+        assert sidebar._items[10].has_class("active")
+        assert sidebar._items[11].has_class("-highlight")
+
+        chat12 = next(chat for chat in sidebar._all_chats if chat.id == 12)
+        await sidebar.touch_chat(chat12, "newest", datetime.now(), unread_delta=1)
+        await pilot.pause()
+        assert [chat.id for chat in sidebar._visible_chats] == [12, 10, 11]
+        assert list_view.index == 2
+        assert list_view.children[2].name == "11"
+        assert sidebar._items[10].has_class("active")
+
+
+@pytest.mark.asyncio
+async def test_sidebar_long_row_fits_available_width(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=MultiChatService())
+    async with app.run_test(size=(80, 24)) as pilot:
+        screen = await _boot_main(app, pilot)
+        sidebar = screen.sidebar
+        now = datetime.now()
+        await sidebar.set_chats(
+            [
+                Chat(
+                    id=99,
+                    title="Очень длинный заголовок чата с бейджем и метками",
+                    kind=ChatKind.GROUP,
+                    unread=123,
+                    pinned=True,
+                    muted=True,
+                    last_date=now,
+                )
+            ]
+        )
+        await pilot.pause()
+        row = sidebar._items[99].query_one(".chat-row")
+        rendered = str(row.render())
+        assert cell_len(rendered) <= sidebar._row_content_width()
+        assert "…" in rendered
+        assert rendered.endswith(now.strftime("%H:%M"))
+
+
+@pytest.mark.asyncio
+async def test_help_fits_and_scrolls_on_standard_terminal(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=SlowConnectService())
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app.action_help()
+        await pilot.pause()
+        help_screen = app.screen
+        assert isinstance(help_screen, HelpScreen)
+        box = help_screen.query_one("#help-box")
+        await pilot.pause()
+        assert box.region.x >= 0
+        assert box.region.y >= 0
+        assert box.region.right <= 80
+        assert box.region.bottom <= 24
+        assert box.max_scroll_y > 0
+
+        box.scroll_end(animate=False)
+        await pilot.pause()
+        await pilot.pause()
+        close_button = help_screen.query_one("#help-close")
+        assert close_button.region.bottom <= box.region.bottom
+        assert close_button.region.y >= box.region.y
+
+
+@pytest.mark.asyncio
+async def test_login_and_keybar_adapt_to_small_terminal(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=SlowConnectService())
+    async with app.run_test(size=(50, 16)) as pilot:
+        await pilot.pause()
+        login = app.screen
+        assert isinstance(login, LoginScreen)
+        await pilot.pause()
+        assert login.query_one("#login-logo").display is False
+        box = login.query_one("#login-box")
+        assert box.region.x >= 0
+        assert box.region.right <= 50
+        assert box.region.bottom <= 16
+        input_widget = login.query_one("#login-input")
+        submit = login.query_one("#login-submit")
+        assert input_widget.region.bottom <= 16
+        assert submit.region.bottom <= 16
+        keybar = login.query_one("#login-keybar")
+        rendered = str(keybar.render())
+        assert cell_len(rendered) <= keybar.size.width
+        assert "Enter" in rendered
+
+
+@pytest.mark.asyncio
+async def test_status_and_keybar_truncate_on_narrow_terminal(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=MultiChatService())
+    async with app.run_test(size=(60, 20)) as pilot:
+        screen = await _boot_main(app, pilot)
+        await pilot.pause()
+        assert screen.sidebar.outer_size.width == 20
+        assert screen.chat_panel.outer_size.width == 40
+
+        screen.status_bar.update_status(
+            connected=True,
+            user="Очень длинное имя пользователя",
+            chat="Очень длинный заголовок чата для проверки обрезки",
+            unread=12,
+            hint="Ctrl+P — команды",
+        )
+        await pilot.pause()
+        status_text = str(screen.status_bar.render())
+        assert cell_len(status_text) <= screen.status_bar.size.width
+        assert "Ctrl+P" in status_text
+        assert "…" in status_text
+        assert "Очень длинное имя" not in status_text
+
+        keybar = screen.query_one("#keybar")
+        keybar_text = str(keybar.render())
+        assert cell_len(keybar_text) <= keybar.size.width
+        assert "F1" in keybar_text
+        assert "F10" not in keybar_text
+
+
+@pytest.mark.asyncio
+async def test_message_wrapping_aligns_continuation_lines(tmp_path: Path) -> None:
+    app = TgCliApp(config=_login_config(tmp_path), service=FakeService())
+    async with app.run_test(size=(80, 24)) as pilot:
+        screen = await _boot_main(app, pilot)
+        view = screen.chat_view
+        chat = screen._current_chat
+        assert chat is not None
+        now = datetime.now()
+        long_text = (
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda "
+            "mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega"
+        )
+        messages = [
+            Message(70, long_text, False, now, sender_name="Friend"),
+            Message(71, long_text, False, now, sender_name="小明"),
+        ]
+        await view.show_chat(chat)
+        await view.set_messages(chat, messages, False)
+        await pilot.pause()
+        widgets = [
+            child for child in view.scroll.children if child.has_class("message")
+        ]
+        assert len(widgets) == 2
+        for widget in widgets:
+            sender = widget.message.sender_name
+            prefix_width = cell_len(f"{format_time(now)} <{sender}> ")
+            width = widget.size.width
+            height = widget.size.height
+            assert height >= 2
+            lines = [
+                "".join(span.text for span in line).rstrip()
+                for line in widget.render_lines(Region(0, 0, width, height))
+            ]
+            lines = [line for line in lines if line]
+            assert len(lines) >= 2
+            for continuation in lines[1:]:
+                assert continuation[:prefix_width] == " " * prefix_width
+                assert continuation[prefix_width : prefix_width + 1] != " "

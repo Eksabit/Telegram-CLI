@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
+from rich.cells import cell_len
 from rich.markup import escape
 from rich.text import Text
 from textual import events
@@ -16,8 +17,8 @@ from ..telegram.models import (
     Chat,
     SERVICE_ACTION_KEYS,
     format_chat_time,
-    truncate,
 )
+from .text_utils import fit_text
 from .theme import theme_color
 
 
@@ -41,6 +42,7 @@ class Sidebar(Vertical):
         self._row_sigs: dict[int, tuple[object, ...]] = {}
         self._empty_label: str | None = None
         self._search_timer: Timer | None = None
+        self._layout_width = 0
 
     def compose(self) -> ComposeResult:
         yield Input(placeholder=self.t("search_placeholder"), id="chat-search")
@@ -96,6 +98,9 @@ class Sidebar(Vertical):
         self._visible_chats = visible
 
         list_view = self.list_view
+        cursor_chat_id = self._cursor_chat_id(list_view)
+        self._layout_width = self._row_content_width()
+
         if not visible:
             empty_text = self.t("no_search_results") if query else self.t("no_chats")
             if self._items or self._empty_label != empty_text:
@@ -104,8 +109,12 @@ class Sidebar(Vertical):
                 self._row_sigs.clear()
                 self._empty_label = empty_text
                 await list_view.append(
-                    ListItem(Static(empty_text, classes="empty"), classes="chat-item")
+                    ListItem(
+                        Static(empty_text, classes="empty"),
+                        classes="chat-empty-item",
+                    )
                 )
+                list_view.index = None
             return
 
         if self._empty_label is not None:
@@ -151,16 +160,25 @@ class Sidebar(Vertical):
                 list_view.move_child(item, after=children[-1])
 
         active_index: int | None = None
+        visible_index = {chat.id: index for index, chat in enumerate(visible)}
         for index, chat in enumerate(visible):
             item = self._items[chat.id]
             is_active = chat.id == self._active_chat_id
             item.set_class(is_active, "active")
             if is_active:
                 active_index = index
-        if active_index is not None:
-            list_view.index = active_index
-        elif self._active_chat_id is not None:
-            list_view.index = None
+
+        # Keep the keyboard cursor on the chat the user was navigating to.
+        # Background updates (incoming messages, unread counts, search) must
+        # not snap the cursor back to the open chat.
+        target_index: int | None = None
+        if cursor_chat_id is not None and cursor_chat_id in visible_index:
+            target_index = visible_index[cursor_chat_id]
+        elif active_index is not None:
+            target_index = active_index
+        elif cursor_chat_id is not None and visible:
+            target_index = 0
+        list_view.index = target_index
 
     def _preview(self, chat: Chat) -> str:
         if chat.last_text:
@@ -171,6 +189,30 @@ class Sidebar(Vertical):
             )
         return ""
 
+    def _cursor_chat_id(self, list_view: ListView) -> int | None:
+        index = list_view.index
+        children = list_view.children
+        if index is None or not (0 <= index < len(children)):
+            return None
+        name = children[index].name
+        if not name:
+            return None
+        try:
+            return int(name)
+        except (TypeError, ValueError):
+            return None
+
+    def _row_content_width(self) -> int:
+        """Return the usable text width of one chat row in cells."""
+        try:
+            width = self.list_view.scrollable_content_region.width - 2
+        except Exception:
+            width = 0
+        if width <= 0:
+            outer = self.size.width + 2 if self.size.width else 38
+            width = outer - 8
+        return max(12, width)
+
     def _chat_signature(self, chat: Chat) -> tuple[object, ...]:
         return (
             chat.title,
@@ -178,6 +220,7 @@ class Sidebar(Vertical):
             chat.pinned,
             chat.muted,
             format_chat_time(chat.last_date, self.t),
+            self._row_content_width(),
         )
 
     def _chat_renderable(self, chat: Chat) -> Text:
@@ -199,10 +242,27 @@ class Sidebar(Vertical):
             if chat.unread
             else ""
         )
-        title = escape(truncate(chat.title, 22))
+        marks_width = cell_len("*" * int(chat.pinned) + "-" * int(chat.muted))
+        if marks_width:
+            marks_width += 1  # trailing space
+        badge_width = cell_len(str(chat.unread)) + 3 if chat.unread else 0
+        fixed_width = marks_width + badge_width + 2 + cell_len(time_text)
+        title_width = max(1, self._row_content_width() - fixed_width)
+        title = escape(fit_text(chat.title, title_width))
         return Text.from_markup(
             f"{marks}[bold]{title}[/bold]{badge}  [{dim_color}]{escape(time_text)}[/]"
         )
+
+    def on_resize(self, event: events.Resize) -> None:
+        if not self.is_mounted:
+            return
+        width = self._row_content_width()
+        if width == self._layout_width:
+            return
+        self._layout_width = width
+        if self._row_sigs:
+            self._row_sigs.clear()
+            self.run_worker(self._rebuild(), group="resize", exclusive=True)
 
     def refresh_theme(self) -> None:
         """Re-render chat rows after the app theme changed."""
